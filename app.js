@@ -1,7 +1,7 @@
 // ==========================================
-// 🏷️ 存股族 V1.1 (2026-04-27)
+// 🏷️ 存股族 V1.2 (2026-12-03)
 // ==========================================
-const APP_VERSION = 'V1.1';
+const APP_VERSION = 'V1.2';
 
 // ==========================================
 // 1. 本地/雲端資料庫雙軌並行 (Offline/Online Sync)
@@ -191,7 +191,7 @@ function calculatePortfolio(data, quotes) {
         }
         
         // 自動補全舊資料：若為美股但無 currency 標記，則自動賦予 USD
-        let isUS = asset.currency === 'USD' || /^[A-Za-z-=]+$/.test(asset.ticker);
+        let isUS = asset.currency === 'USD' || /^[A-Za-z\-=]+$/.test(asset.ticker);
         
         holdingsMap[asset.id] = {
             ...asset,
@@ -201,9 +201,11 @@ function calculatePortfolio(data, quotes) {
             totalInvestedUSD: 0, // 新增 USD 追蹤
             totalDividends: 0,
             currentMarketPrice: quotes[asset.ticker] || fallbackPrice,
+            // V1.2: 昨收價 (僅在有即時報價時才有意義，用於計算今日損益)
+            prevClose: (quotes[asset.ticker] && quotes._prev && quotes._prev[asset.ticker]) || null,
             txDetails: []
         };
-        assetRealized[asset.id] = { ticker: asset.ticker, name: asset.name, realizedPnL: 0, maxInvested: 0, totalCostBasisRealized: 0, firstDate: null, lastDate: null, details: [] };
+        assetRealized[asset.id] = { id: asset.id, ticker: asset.ticker, name: asset.name, realizedPnL: 0, maxInvested: 0, totalCostBasisRealized: 0, firstDate: null, lastDate: null, details: [] };
     });
 
     const sortedTx = [...data.transactions].sort((a, b) => a.date - b.date);
@@ -247,6 +249,14 @@ function calculatePortfolio(data, quotes) {
             if (ar && h.totalInvested > ar.maxInvested) ar.maxInvested = h.totalInvested;
             h.totalShares += tx.quantity;
             h.txDetails.push({ date: tx.date, type: '買進', qty: tx.quantity, price: tx.price, currency: txCurrency, originalPrice: txOriginalPrice, exchangeRate: txExchangeRate });
+            // V1.2: 歷史損益明細也記錄買進資訊
+            if (ar) {
+                ar.details.push({
+                    date: tx.date, type: '買進', qty: tx.quantity, price: tx.price,
+                    currency: txCurrency, originalPrice: txOriginalPrice,
+                    cost: (tx.price * tx.quantity) + tx.fee, pnl: null, pnlPct: null
+                });
+            }
         } else if (tx.type === 'sell') {
             h.txDetails.push({ date: tx.date, type: '賣出', qty: tx.quantity, price: tx.price, currency: txCurrency, originalPrice: txOriginalPrice, exchangeRate: txExchangeRate });
             const avgCost = h.totalShares > 0 ? h.totalInvested / h.totalShares : 0;
@@ -295,6 +305,9 @@ function calculatePortfolio(data, quotes) {
 
     let totalMarketValue = 0;
     let totalInvested = 0;
+    let totalTodayPnL = 0;
+    let totalPrevValue = 0;
+    let hasTodayData = false;
     let holdings = [];
 
     Object.values(holdingsMap).forEach(h => {
@@ -311,6 +324,20 @@ function calculatePortfolio(data, quotes) {
             h.currentValueUSD = h.totalShares * h.currentMarketPriceUSD;
             h.unrealizedPnLUSD = h.currentValueUSD - h.totalInvestedUSD;
             h.unrealizedPnLPctUSD = h.totalInvestedUSD > 0 ? (h.unrealizedPnLUSD / h.totalInvestedUSD) * 100 : 0;
+        }
+
+        // V1.2: 今日損益 = 股數 × (現價 − 昨收)，皆為台幣計價 (美股已於報價層換算)
+        if (h.prevClose && h.prevClose > 0) {
+            h.dayChange = h.currentMarketPrice - h.prevClose;
+            h.dayChangePct = (h.dayChange / h.prevClose) * 100;
+            h.todayPnL = h.dayChange * h.totalShares;
+            totalTodayPnL += h.todayPnL;
+            totalPrevValue += h.prevClose * h.totalShares;
+            hasTodayData = true;
+        } else {
+            h.dayChange = null;
+            h.dayChangePct = null;
+            h.todayPnL = null;
         }
 
         totalMarketValue += h.currentValue;
@@ -333,7 +360,11 @@ function calculatePortfolio(data, quotes) {
         yearlyRealized,
         assetRealized,
         totalRealizedThisYear,
-        totalRealizedPctThisYear
+        totalRealizedPctThisYear,
+        totalInvested,
+        hasTodayData,
+        totalTodayPnL,
+        totalTodayPnLPct: totalPrevValue > 0 ? (totalTodayPnL / totalPrevValue) * 100 : 0
     };
 }
 
@@ -349,6 +380,7 @@ async function fetchQuotes(tickers) {
     if (!queryTickers.includes('USDTWD=X')) queryTickers.push('USDTWD=X');
     
     let result = {};
+    let prevMap = {}; // V1.2: 備援模式下的昨收價
     let debugErrors = [];
 
     // 0. 優先使用無敵的 Google Apps Script Proxy
@@ -358,7 +390,9 @@ async function fetchQuotes(tickers) {
             const res = await fetch(`${GAS_QUOTE_URL}?q=${queryTickers.join(',')}`);
             if (res.ok) {
                 result = await res.json();
-                
+                // V1.2: 新版報價引擎會額外回傳 _prev (昨收價)；舊版引擎沒有此欄位時，今日損益會顯示 "--"
+                const gasPrev = (result && typeof result._prev === 'object' && result._prev) ? result._prev : {};
+                delete result._prev;
                 // GAS 若因舊版正則表達式擋掉 '=' 導致沒抓到 USDTWD=X，則在本地直接用備援抓取
                 if (!result['USDTWD=X']) {
                     try {
@@ -378,10 +412,12 @@ async function fetchQuotes(tickers) {
                 window.liveUSDTWD = liveRate;
                 
                 for (let t of tickers) {
-                    if (result[t] && /^[A-Za-z\-]+$/.test(t) && t !== 'USDTWD=X') {
-                        result[t] = result[t] * liveRate;
+                    if (/^[A-Za-z\-]+$/.test(t) && t !== 'USDTWD=X') {
+                        if (result[t]) result[t] = result[t] * liveRate;
+                        if (gasPrev[t]) gasPrev[t] = gasPrev[t] * liveRate;
                     }
                 }
+                result._prev = gasPrev;
                 return result;
             }
         } catch (e) {
@@ -400,6 +436,8 @@ async function fetchQuotes(tickers) {
                     if (tickers.includes(item.Code)) {
                         const price = parseFloat(item.ClosingPrice);
                         if (!isNaN(price)) result[item.Code] = price;
+                        const chg = parseFloat(item.Change);
+                        if (!isNaN(price) && !isNaN(chg)) prevMap[item.Code] = price - chg;
                     }
                 });
             } else {
@@ -434,7 +472,7 @@ async function fetchQuotes(tickers) {
     for (let ticker of queryTickers) {
         if (!result[ticker]) {
             // 判別：如果代號全為英文字母/連字號 (如 QQQ, AAPL, BRK-B) 或是匯率 USDTWD=X，視為美股或外匯
-            const isUS = /^[A-Za-z-=]+$/.test(ticker);
+            const isUS = /^[A-Za-z\-=]+$/.test(ticker);
             const trySuffixes = isUS ? [''] : ['.TW', '.TWO'];
 
             for (let suffix of trySuffixes) {
@@ -446,6 +484,8 @@ async function fetchQuotes(tickers) {
                         const price = yData.chart?.result?.[0]?.meta?.regularMarketPrice;
                         if (price) {
                             result[ticker] = price;
+                            const prev = yData.chart?.result?.[0]?.meta?.chartPreviousClose ?? yData.chart?.result?.[0]?.meta?.previousClose;
+                            if (prev) prevMap[ticker] = prev;
                             break; // 抓到就跳出 suffix 迴圈
                         }
                     } else {
@@ -467,10 +507,12 @@ async function fetchQuotes(tickers) {
     window.liveUSDTWD = liveRate;
     
     for (let t of tickers) {
-        if (result[t] && /^[A-Za-z\-]+$/.test(t) && t !== 'USDTWD=X') {
-            result[t] = result[t] * liveRate;
+        if (/^[A-Za-z\-]+$/.test(t) && t !== 'USDTWD=X') {
+            if (result[t]) result[t] = result[t] * liveRate;
+            if (prevMap[t]) prevMap[t] = prevMap[t] * liveRate;
         }
     }
+    result._prev = prevMap;
 
     if (debugErrors.length > 0) result._errors = debugErrors.join(', ');
     return result;
@@ -482,6 +524,7 @@ async function fetchQuotes(tickers) {
 let currentData = { assets: [], transactions: [] };
 
 let currentQuotes = {};
+let currentHoldingsCache = []; // 快取 holdings 供資產配置事件回呼使用
 let chartInstance = null;
 let yearlyChartInstance = null;
 
@@ -496,7 +539,7 @@ async function refreshUI() {
     
     const summary = calculatePortfolio(currentData, currentQuotes);
     
-    renderDashboard(summary.holdings, summary.totalMarketValue, summary.totalUnrealizedPnL, summary.totalUnrealizedPnLPct, summary.totalRealizedThisYear, summary.totalRealizedPctThisYear);
+    renderDashboard(summary.holdings, summary);
     renderHoldings(summary.holdings);
     renderHistory(currentData.transactions, currentData.assets);
     renderRealized(summary.yearlyRealized, summary.assetRealized);
@@ -506,18 +549,37 @@ async function refreshUI() {
     renderAssetAllocation(summary.holdings);
 }
 
-function renderDashboard(holdings, totalMarketValue, totalUnrealizedPnL, totalUnrealizedPnLPct, totalRealizedThisYear, totalRealizedPctThisYear) {
-    document.getElementById('total-market-value').textContent = formatCurrency(totalMarketValue);
-    
-    const pnlEl = document.getElementById('total-unrealized-pnl');
-    const pnlSign = totalUnrealizedPnL >= 0 ? '+' : '';
-    pnlEl.textContent = `${pnlSign} ${formatCurrency(totalUnrealizedPnL)} (${pnlSign}${totalUnrealizedPnLPct.toFixed(2)}%)`;
-    pnlEl.className = `pnl-value ${totalUnrealizedPnL >= 0 ? 'positive' : 'negative'}`;
+// V1.2: 損益顏色與正負號共用工具 (台股慣例：紅漲綠跌，0 為灰色)
+const pnlClass = (v) => v > 0 ? 'positive' : (v < 0 ? 'negative' : 'neutral');
+const pnlSign = (v) => v > 0 ? '+' : '';
 
-    const realEl = document.getElementById('total-realized-pnl');
-    const realSign = totalRealizedThisYear >= 0 ? '+' : '';
-    realEl.textContent = `${realSign} ${formatCurrency(totalRealizedThisYear)} (${realSign}${totalRealizedPctThisYear.toFixed(2)}%)`;
-    realEl.className = `pnl-value ${totalRealizedThisYear >= 0 ? 'positive' : 'negative'}`;
+function setPnlCell(valueId, pctId, value, pct) {
+    const vEl = document.getElementById(valueId);
+    const pEl = document.getElementById(pctId);
+    if (value === null || value === undefined) {
+        vEl.textContent = '--';
+        vEl.className = 'cell-value neutral';
+        pEl.textContent = '--';
+        pEl.className = 'cell-pct neutral';
+        return;
+    }
+    const cls = pnlClass(value);
+    vEl.textContent = `${pnlSign(value)}${formatCurrency(value)}`;
+    vEl.className = `cell-value ${cls}`;
+    pEl.textContent = `${pnlSign(value)}${pct.toFixed(2)}%`;
+    pEl.className = `cell-pct ${cls}`;
+}
+
+function renderDashboard(holdings, summary) {
+    document.getElementById('total-market-value').textContent = formatCurrency(summary.totalMarketValue);
+    document.getElementById('total-cost').textContent = formatCurrency(summary.totalInvested);
+
+    // 今日損益 (需新版報價引擎提供昨收價；無資料時顯示 "--")
+    setPnlCell('today-pnl', 'today-pnl-pct', summary.hasTodayData ? summary.totalTodayPnL : null, summary.totalTodayPnLPct);
+    // 未實現損益
+    setPnlCell('total-unrealized-pnl', 'total-unrealized-pnl-pct', summary.totalUnrealizedPnL, summary.totalUnrealizedPnLPct);
+    // 今年已實現損益
+    setPnlCell('total-realized-pnl', 'total-realized-pnl-pct', summary.totalRealizedThisYear, summary.totalRealizedPctThisYear);
 
     const ctx = document.getElementById('portfolioChart').getContext('2d');
     const labels = holdings.map(h => h.name);
@@ -786,18 +848,11 @@ window.deleteAllocAccount = function(category, id) {
     renderAssetAllocation(currentHoldingsCache);
 };
 
-// 快取 holdings 供事件回呼使用
-let currentHoldingsCache = [];
-
 function renderHoldings(holdings) {
     const list = document.getElementById('holdings-list');
-    list.innerHTML = holdings.length === 0 ? '<p style="color:#a1aab3;">目前無庫存庫存</p>' : '';
+    list.innerHTML = holdings.length === 0 ? '<p style="color:#a1aab3;">目前無庫存</p>' : '';
     
     holdings.forEach(h => {
-        const isPositive = h.unrealizedPnL >= 0;
-        const colorClass = isPositive ? 'positive' : 'negative';
-        const sign = isPositive ? '+' : '';
-        
         const isUS = h.currency === 'USD';
         
         let detailsHtml = h.txDetails.slice().reverse().map(d => {
@@ -846,6 +901,31 @@ function renderHoldings(holdings) {
         } else {
             pnlLines = `<span class="stat-value ${pnlColorClass}">${pnlTwdSign}${formatCurrency(displayTwdPnL)} (${pnlTwdSign}${h.unrealizedPnLPct.toFixed(2)}%)</span>`;
         }
+
+        // V1.2: 股價漲跌幅 + 今日損益
+        const rate = window.liveUSDTWD || 32.5;
+        let changeHtml = '';
+        let todayLines = '<span class="stat-value neutral">--</span>';
+        let priceClass = '';
+        if (h.todayPnL !== null && h.todayPnL !== undefined) {
+            const dCls = pnlClass(h.dayChange);
+            const dSign = pnlSign(h.dayChange);
+            priceClass = dCls;
+            const chgAbs = isUS ? h.dayChange / rate : h.dayChange;
+            changeHtml = `<div class="price-change ${dCls}">${dSign}${formatPrice(chgAbs)} (${dSign}${h.dayChangePct.toFixed(2)}%)</div>`;
+
+            const tCls = pnlClass(h.todayPnL);
+            const tSign = pnlSign(h.todayPnL);
+            if (isUS) {
+                const todayUSD = h.todayPnL / rate;
+                todayLines = `
+                    <span class="stat-value ${tCls}">${tSign}$${formatInteger(todayUSD)}</span>
+                    <span style="font-size: 11px; margin-top: 2px;" class="${tCls}">NT$${tSign}${formatInteger(h.todayPnL)}</span>
+                `;
+            } else {
+                todayLines = `<span class="stat-value ${tCls}">${tSign}${formatCurrency(h.todayPnL)}</span>`;
+            }
+        }
         
         list.innerHTML += `
             <div class="list-item" style="cursor: pointer;" onclick="toggleDetails(this, event)" title="點擊展開/收合明細">
@@ -854,9 +934,12 @@ function renderHoldings(holdings) {
                         <span class="item-title">${h.name}</span>
                         <span class="item-subtitle">${h.ticker}</span>
                     </div>
-                    <div class="item-price">${priceStr}</div>
+                    <div class="price-block">
+                        <div class="item-price ${priceClass}">${priceStr}</div>
+                        ${changeHtml}
+                    </div>
                 </div>
-                <div class="item-row" style="margin-top: 8px;">
+                <div class="item-row" style="margin-top: 4px;">
                     <div class="stat-col" style="flex: 0.8;">
                         <span class="stat-label">股數</span>
                         <span class="stat-value">${formatFloat(h.totalShares)}</span>
@@ -865,9 +948,15 @@ function renderHoldings(holdings) {
                         <span class="stat-label">均價</span>
                         <span class="stat-value">${avgCostStr}</span>
                     </div>
-                    <div class="stat-col" style="flex: 1.2;">
+                    <div class="stat-col stat-end" style="flex: 1.2;">
                         <span class="stat-label">市值</span>
                         <span class="stat-value">${mktValStr}</span>
+                    </div>
+                </div>
+                <div class="item-row" style="align-items: flex-start; padding-top: 10px; border-top: 1px dashed var(--glass-border);">
+                    <div class="stat-col" style="flex: 1;">
+                        <span class="stat-label">今日損益</span>
+                        ${todayLines}
                     </div>
                     <div class="stat-col stat-end" style="flex: 1.5;">
                         <span class="stat-label">未實現損益</span>
@@ -983,6 +1072,18 @@ function renderRealized(yearlyRealized, assetRealized) {
         }
         
         let detailsHtml = a.details.slice().reverse().map(d => {
+            // V1.2: 買進列顯示成交價與投入成本 (中性灰色，不計入損益)
+            if (d.type === '買進') {
+                const buyPriceStr = (d.currency === 'USD' && d.originalPrice)
+                    ? `@ US$${formatPrice(d.originalPrice)}`
+                    : `@ ${formatPrice(d.price)}`;
+                return `
+                <div class="details-row">
+                    <span style="color: var(--text-secondary);">${d.date.toLocaleDateString('zh-TW')} <span class="tag-buy">${d.type}</span> ${formatFloat(d.qty)}股 ${buyPriceStr}</span>
+                    <span class="neutral" style="font-weight: 600;">成本 ${formatCurrency(d.cost)}</span>
+                </div>
+            `;
+            }
             const dColor = d.pnl >= 0 ? 'positive' : 'negative';
             const dSign = d.pnl >= 0 ? '+' : '';
             const pctStr = d.pnlPct !== null ? `(${dSign}${d.pnlPct.toFixed(2)}%)` : '';
