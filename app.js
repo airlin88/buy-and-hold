@@ -572,6 +572,41 @@ function setPnlCell(valueId, pctId, value, pct) {
     pEl.className = `cell-pct ${cls}`;
 }
 
+// 高對比圓餅圖配色（暖冷色交錯排列，相鄰區塊不重複、不撞色）
+const HIGH_CONTRAST_PALETTE = [
+    '#ef4444', // 鮮紅
+    '#06b6d4', // 亮青
+    '#f59e0b', // 琥珀橘
+    '#6366f1', // 靛藍
+    '#22c55e', // 鮮綠
+    '#ec4899', // 桃紅
+    '#eab308', // 亮黃
+    '#3b82f6', // 寶藍
+    '#f97316', // 橘紅
+    '#a855f7', // 亮紫
+    '#84cc16', // 萊姆綠
+    '#fb7185', // 珊瑚粉
+    '#14b8a6', // 湖水綠
+    '#e2e8f0', // 銀白
+    '#38bdf8', // 天藍
+    '#d946ef'  // 洋紅紫
+];
+
+function generateDistinctColors(count) {
+    const colors = [];
+    for (let i = 0; i < count; i++) {
+        if (i < HIGH_CONTRAST_PALETTE.length) {
+            colors.push(HIGH_CONTRAST_PALETTE[i]);
+        } else {
+            // 超過 16 檔時以黃金角 (137.508°) 動態生成高對比色相，避免相鄰撞色
+            const hue = Math.round((i * 137.508 + 25) % 360);
+            const lightness = (i % 2 === 0) ? 58 : 48;
+            colors.push(`hsl(${hue}, 78%, ${lightness}%)`);
+        }
+    }
+    return colors;
+}
+
 function renderDashboard(holdings, summary) {
     document.getElementById('total-market-value').textContent = formatCurrency(summary.totalMarketValue);
     document.getElementById('total-cost').textContent = formatCurrency(summary.totalInvested);
@@ -584,9 +619,10 @@ function renderDashboard(holdings, summary) {
     setPnlCell('total-realized-pnl', 'total-realized-pnl-pct', summary.totalRealizedThisYear, summary.totalRealizedPctThisYear);
 
     const ctx = document.getElementById('portfolioChart').getContext('2d');
-    const labels = holdings.map(h => h.name);
-    const data = holdings.map(h => h.currentValue);
-    const bgColors = ['#4f46e5', '#ec4899', '#3b82f6', '#10b981', '#f59e0b', '#8b5cf6', '#14b8a6']; 
+    const sortedHoldings = [...holdings].sort((a, b) => b.currentValue - a.currentValue);
+    const labels = sortedHoldings.map(h => h.name);
+    const data = sortedHoldings.map(h => h.currentValue);
+    const bgColors = generateDistinctColors(sortedHoldings.length);
 
     if (chartInstance) chartInstance.destroy();
     
@@ -594,7 +630,7 @@ function renderDashboard(holdings, summary) {
         type: 'doughnut',
         data: {
             labels: labels,
-            datasets: [{ data: data, backgroundColor: bgColors, borderWidth: 0, hoverOffset: 10 }]
+            datasets: [{ data: data, backgroundColor: bgColors, borderColor: '#191c24', borderWidth: 2, hoverOffset: 10 }]
         },
         options: {
             responsive: true, maintainAspectRatio: false, cutout: '70%',
@@ -688,13 +724,13 @@ function renderAssetAllocation(holdings) {
         `📊 期貨 ${pct(futuresTotal)}`,
         `🏦 債券 ${pct(bondsTotal)}`
     ];
-    const chartColors = ['#10b981', '#6366f1', '#f59e0b', '#3b82f6'];
+    const chartColors = ['#22c55e', '#f43f5e', '#f59e0b', '#06b6d4'];
 
     allocationChartInstance = new Chart(ctx, {
         type: 'doughnut',
         data: {
             labels: chartLabels,
-            datasets: [{ data: chartData, backgroundColor: chartColors, borderWidth: 0, hoverOffset: 8 }]
+            datasets: [{ data: chartData, backgroundColor: chartColors, borderColor: '#191c24', borderWidth: 2, hoverOffset: 8 }]
         },
         options: {
             responsive: true, maintainAspectRatio: false, cutout: '65%',
@@ -721,7 +757,7 @@ function renderAssetAllocation(holdings) {
     container.innerHTML = '';
 
     // — 1. 現金
-    container.innerHTML += buildManualSection('cash', '💵 現金', cashTotal, pct(cashTotal), allocData.cash, '#10b981');
+    container.innerHTML += buildManualSection('cash', '💵 現金', cashTotal, pct(cashTotal), allocData.cash, '#22c55e');
 
     // — 2. 股票（自動）
     const stockSubHtml = `
@@ -733,9 +769,9 @@ function renderAssetAllocation(holdings) {
     `;
     container.innerHTML += `
         <div class="alloc-section" style="border: 1px solid var(--glass-border); border-radius: 12px; margin-bottom: 10px; overflow: hidden;">
-            <div class="alloc-header" onclick="toggleAllocSection(this)" style="display: flex; justify-content: space-between; align-items: center; padding: 12px; cursor: pointer; background: rgba(99,102,241,0.08);">
+            <div class="alloc-header" onclick="toggleAllocSection(this)" style="display: flex; justify-content: space-between; align-items: center; padding: 12px; cursor: pointer; background: rgba(244,63,94,0.08);">
                 <span style="font-weight: 600; font-size: 14px;">📈 股票</span>
-                <span style="font-size: 13px; color: var(--text-secondary);">${formatCurrency(stockTotal)} <span style="color: #6366f1; font-weight: 600;">(${pct(stockTotal)})</span></span>
+                <span style="font-size: 13px; color: var(--text-secondary);">${formatCurrency(stockTotal)} <span style="color: #f43f5e; font-weight: 600;">(${pct(stockTotal)})</span></span>
             </div>
             <div class="alloc-body" style="display: none;">
                 ${stockSubHtml}
@@ -747,7 +783,7 @@ function renderAssetAllocation(holdings) {
     container.innerHTML += buildManualSection('futures', '📊 期貨', futuresTotal, pct(futuresTotal), allocData.futures, '#f59e0b');
 
     // — 4. 債券
-    container.innerHTML += buildManualSection('bonds', '🏦 債券', bondsTotal, pct(bondsTotal), allocData.bonds, '#3b82f6');
+    container.innerHTML += buildManualSection('bonds', '🏦 債券', bondsTotal, pct(bondsTotal), allocData.bonds, '#06b6d4');
 }
 
 function buildStockSubRow(label, total, pctStr, holdingsList) {
