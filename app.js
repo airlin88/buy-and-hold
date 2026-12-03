@@ -184,7 +184,7 @@ function calculatePortfolio(data, quotes) {
 
     data.assets.forEach(asset => {
         let fallbackPrice = 0;
-        const assetTxs = data.transactions.filter(t => t.assetId === asset.id && t.type !== 'dividend');
+        const assetTxs = data.transactions.filter(t => t.assetId === asset.id && t.type !== 'dividend' && t.price > 0);
         if (assetTxs.length > 0) {
             assetTxs.sort((a, b) => new Date(a.date) - new Date(b.date));
             fallbackPrice = assetTxs[assetTxs.length - 1].price;
@@ -282,7 +282,9 @@ function calculatePortfolio(data, quotes) {
                 assetRealized[tx.assetId].realizedPnL += realized;
                 assetRealized[tx.assetId].totalCostBasisRealized += costBasis;
                 assetRealized[tx.assetId].details.push({
-                    date: tx.date, type: '賣出', qty: tx.quantity, price: tx.price, pnl: realized, pnlPct: costBasis > 0 ? (realized / costBasis) * 100 : 0
+                    date: tx.date, type: '賣出', qty: tx.quantity, price: tx.price,
+                    currency: txCurrency, originalPrice: txOriginalPrice,
+                    pnl: realized, pnlPct: costBasis > 0 ? (realized / costBasis) * 100 : 0
                 });
             }
 
@@ -1080,17 +1082,20 @@ function renderRealized(yearlyRealized, assetRealized) {
                 return `
                 <div class="details-row">
                     <span style="color: var(--text-secondary);">${d.date.toLocaleDateString('zh-TW')} <span class="tag-buy">${d.type}</span> ${formatFloat(d.qty)}股 ${buyPriceStr}</span>
-                    <span class="neutral" style="font-weight: 600;">成本 ${formatCurrency(d.cost)}</span>
+                    <span class="neutral" style="font-weight: 600; white-space: nowrap; margin-left: auto;">成本 ${formatCurrency(d.cost)}</span>
                 </div>
             `;
             }
             const dColor = d.pnl >= 0 ? 'positive' : 'negative';
             const dSign = d.pnl >= 0 ? '+' : '';
             const pctStr = d.pnlPct !== null ? `(${dSign}${d.pnlPct.toFixed(2)}%)` : '';
+            const sellPriceStr = d.type === '賣出'
+                ? ((d.currency === 'USD' && d.originalPrice) ? ` @ US$${formatPrice(d.originalPrice)}` : ` @ ${formatPrice(d.price)}`)
+                : '';
             return `
                 <div class="details-row">
-                    <span style="color: var(--text-secondary);">${d.date.toLocaleDateString('zh-TW')} <span class="tag-${d.type==='賣出'?'sell':'dividend'}">${d.type}</span> ${formatFloat(d.qty)}股</span>
-                    <span class="${dColor}" style="font-weight: 600;">${dSign}${formatCurrency(d.pnl)} ${pctStr}</span>
+                    <span style="color: var(--text-secondary);">${d.date.toLocaleDateString('zh-TW')} <span class="tag-${d.type==='賣出'?'sell':'dividend'}">${d.type}</span> ${formatFloat(d.qty)}股${sellPriceStr}</span>
+                    <span class="${dColor}" style="font-weight: 600; white-space: nowrap; margin-left: auto;">${dSign}${formatCurrency(d.pnl)} ${pctStr}</span>
                 </div>
             `;
         }).join('');
